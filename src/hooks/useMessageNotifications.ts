@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePrefs } from "@/hooks/usePrefs";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import type { Message } from "@/lib/types";
@@ -43,22 +43,27 @@ function blip() {
 }
 
 /**
- * "Somebody sent a message."
+ * "Somebody sent a message" — while the app is open.
  *
- * Lives in the shell rather than in the chat tab, which is the whole point:
- * the chat's own subscription only exists while the chat is on screen, and the
- * message you want to be told about is by definition one that arrived while
- * you were looking at something else.
+ * The system banner is not made here any more. It comes from Web Push
+ * (`src/lib/push.ts`, `public/sw.js`), which works with the app closed — the
+ * case that matters — and is the only path Android allows at all: Chrome
+ * there refuses `new Notification()` outright. Making a banner here as well
+ * would show every message twice.
  *
- * Two things come out of it. A system notification, when the device has been
- * given permission and has the setting on — and, always, a dot on the Chat tab,
- * because permission may be denied, the browser may not support notifications
- * at all, and a household should still be able to see that the chat has moved.
+ * What this still does, and why it lives in the shell rather than the chat
+ * tab: the chat's own subscription only exists while the chat is on screen,
+ * and the message you want to be told about arrived while you were looking at
+ * something else.
+ *
+ *   - A dot on the Chat tab, always. It needs no permission, and it is what
+ *     the household sees on a device with notifications off.
+ *   - A count, for the Today card.
+ *   - The optional in-app blip, when notifications are on.
  *
  * Direct messages are filtered the same way the chat filters them: every
  * browser is sent every row (there is no login — see migration 0006), and this
- * drops the ones that are not ours as a courtesy rather than as a boundary. A
- * notification for someone else's DM would make that leak visible and loud.
+ * drops the ones that are not ours as a courtesy rather than as a boundary.
  */
 export function useMessageNotifications(meId: string | null, chatOpen: boolean) {
   const { prefs } = usePrefs();
@@ -66,12 +71,6 @@ export function useMessageNotifications(meId: string | null, chatOpen: boolean) 
   /** How many have arrived since the chat was last open, for the Today card. */
   const [unreadCount, setUnreadCount] = useState(0);
   const [chatWasOpen, setChatWasOpen] = useState(chatOpen);
-
-  /** Resolves a sender id to a name for the notification body. */
-  const namesRef = useRef<Record<string, string>>({});
-  const setNames = useCallback((names: Record<string, string>) => {
-    namesRef.current = names;
-  }, []);
 
   // Read inside the subscription callback, which is created once per member.
   // Without the refs, toggling a setting would tear the channel down and
@@ -121,34 +120,12 @@ export function useMessageNotifications(meId: string | null, chatOpen: boolean) 
           setUnread(true);
           setUnreadCount((n) => n + 1);
 
-          // No notification for a message you are watching arrive.
-          if (chatOpenRef.current && !document.hidden) return;
-          if (!settings.current.notify) return;
+          // No sound for a message you are watching arrive, and none from a
+          // tab nobody is looking at — the push banner speaks for that one.
+          if (document.hidden || chatOpenRef.current) return;
+          if (!settings.current.notify || !settings.current.sound) return;
           if (notificationPermission() !== "granted") return;
-
-          const who = row.sender_id ? (namesRef.current[row.sender_id] ?? "Someone") : "Someone";
-          const body =
-            row.message_text.trim() ||
-            (row.attachment_kind === "image"
-              ? "Sent a photo"
-              : row.attachment_kind === "voice"
-                ? "Sent a voice note"
-                : "Sent an attachment");
-
-          try {
-            new Notification(row.recipient_id ? `${who} · just you two` : who, {
-              body: body.slice(0, 140),
-              // One notification per thread replaces the last rather than
-              // stacking: a phone with nine banners from one conversation is
-              // worse than one that says what the latest is.
-              tag: `family-chat:${row.conversation_key ?? "group"}`,
-              icon: "/icons/icon-192.png",
-            });
-            if (settings.current.sound) blip();
-          } catch {
-            // Some browsers refuse a constructed Notification outside a service
-            // worker. The dot above is the fallback, and it has already been set.
-          }
+          blip();
         },
       )
       .subscribe();
@@ -158,25 +135,5 @@ export function useMessageNotifications(meId: string | null, chatOpen: boolean) 
     };
   }, [meId]);
 
-  return { unread, unreadCount, setNames };
-}
-
-/**
- * Ask for permission, from a click.
- *
- * Browsers require a user gesture, and Safari rejects the promise form on some
- * versions — hence the callback branch. Returns what the answer was so the
- * settings screen can say it plainly rather than guessing.
- */
-export async function requestNotificationPermission(): Promise<NotificationPermissionState> {
-  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
-  try {
-    const result = await new Promise<NotificationPermission>((resolve) => {
-      const maybe = Notification.requestPermission((p) => resolve(p));
-      if (maybe && typeof maybe.then === "function") void maybe.then(resolve);
-    });
-    return result;
-  } catch {
-    return Notification.permission;
-  }
+  return { unread, unreadCount };
 }

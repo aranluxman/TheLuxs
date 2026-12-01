@@ -3,13 +3,13 @@
 import { useRef, useState } from "react";
 import {
   notificationPermission,
-  requestNotificationPermission,
   type NotificationPermissionState,
 } from "@/hooks/useMessageNotifications";
 import { usePrefs } from "@/hooks/usePrefs";
 import { useProfileLock } from "@/hooks/useProfileLock";
 import { AVATAR_EDGE, downscaleImage } from "@/lib/image";
 import { MEMBER_COLORS } from "@/lib/palette";
+import { disablePush, enablePush, pushSupport, type PushSupport } from "@/lib/push";
 import {
   CALENDAR_VIEWS,
   CALENDAR_VIEW_LABELS,
@@ -248,24 +248,44 @@ function WeatherBlock() {
 
 function NotificationsBlock() {
   const { prefs, setPrefs } = usePrefs();
-  // Read once into state rather than on every render: `Notification.permission`
-  // is a browser global, and reading it during render would make this component
-  // render differently on the server than on the client.
+  const { currentMember } = useFamily();
+  // Read once into state rather than on every render: these are browser
+  // globals, and reading them during render would make this component render
+  // differently on the server than on the client.
   const [permission, setPermission] = useState<NotificationPermissionState>("default");
+  const [support, setSupport] = useState<PushSupport>("supported");
   const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!checked) {
     setChecked(true);
     setPermission(notificationPermission());
+    setSupport(pushSupport());
   }
 
+  const needsInstall = support === "ios-needs-install";
+  const unsupported = support === "unsupported";
   const blocked = permission === "denied";
-  const unsupported = permission === "unsupported";
+  const on = prefs.notifyMessages && permission === "granted";
 
-  async function enable() {
-    const next = await requestNotificationPermission();
-    setPermission(next);
-    if (next === "granted") setPrefs({ notifyMessages: true });
+  async function turnOn() {
+    if (!currentMember) return;
+    setError(null);
+    setBusy(true);
+    const result = await enablePush(currentMember.id);
+    setBusy(false);
+    setPermission(result.ok ? "granted" : result.permission);
+    if (result.ok) setPrefs({ notifyMessages: true });
+    else setError(result.message);
+  }
+
+  async function turnOff() {
+    setError(null);
+    setPrefs({ notifyMessages: false });
+    setBusy(true);
+    await disablePush();
+    setBusy(false);
   }
 
   return (
@@ -273,31 +293,42 @@ function NotificationsBlock() {
       <Toggle
         label="Tell me about new messages"
         hint={
-          unsupported
-            ? "This browser cannot show notifications."
-            : blocked
-              ? "Blocked in the browser's site settings — turn it back on there first."
-              : permission === "granted"
-                ? "A banner when somebody messages you or the group."
-                : "Needs permission first."
+          needsInstall
+            ? "On iPhone and iPad, add this app to your Home Screen first, then turn this on from there."
+            : unsupported
+              ? "This browser cannot show notifications."
+              : blocked
+                ? "Blocked in the browser's site settings — turn it back on there first."
+                : busy
+                  ? "Connecting this device…"
+                  : on
+                    ? "A banner when somebody messages you or the group — even with the app closed."
+                    : "Needs permission first."
         }
-        checked={prefs.notifyMessages && permission === "granted"}
-        disabled={unsupported || blocked}
-        onChange={(on) => {
-          if (!on) {
-            setPrefs({ notifyMessages: false });
-            return;
-          }
-          if (permission === "granted") setPrefs({ notifyMessages: true });
-          else void enable();
-        }}
+        checked={on}
+        disabled={needsInstall || unsupported || blocked || busy}
+        onChange={(next) => void (next ? turnOn() : turnOff())}
       />
 
+      {error ? <p className="text-danger text-xs">{error}</p> : null}
+
+      {needsInstall ? (
+        <ol className="text-faint mt-1 list-decimal space-y-0.5 pl-5 text-[11px]">
+          <li>
+            Tap <strong>Share</strong> in Safari (the square with the arrow).
+          </li>
+          <li>
+            Choose <strong>Add to Home Screen</strong>.
+          </li>
+          <li>Open the app from your Home Screen and come back here.</li>
+        </ol>
+      ) : null}
+
       <Toggle
-        label="Play a sound"
-        hint="Off by default — a kitchen is loud enough."
+        label="Play a sound in the app"
+        hint="While the app is open. The banner itself uses your phone's own sound."
         checked={prefs.notifySound}
-        disabled={!prefs.notifyMessages || permission !== "granted"}
+        disabled={!on}
         onChange={(notifySound) => setPrefs({ notifySound })}
       />
 

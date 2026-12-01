@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMessageNotifications } from "@/hooks/useMessageNotifications";
 import { usePrefs } from "@/hooks/usePrefs";
 import { useTabActivity, type ActivityTab } from "@/hooks/useTabActivity";
 import { TEXT_SIZE_ROOT_PX, WIDTH_CLASS } from "@/lib/prefs";
+import { syncPush } from "@/lib/push";
 import { useFamily } from "./FamilyProvider";
 import { CalendarTab } from "./CalendarTab";
 import { ChatTab } from "./ChatTab";
@@ -103,7 +104,7 @@ function NavDot() {
 }
 
 export function Shell() {
-  const { currentMember, members, setCurrentMemberId } = useFamily();
+  const { currentMember, setCurrentMemberId } = useFamily();
   const { iconUrl } = useAppIcon();
   const { prefs } = usePrefs();
   // Which tab opens is a per-device setting; the calendar is the default.
@@ -129,19 +130,71 @@ export function Shell() {
     box: barBox,
   } = useNavIndicator(tab);
 
-  const { unread: chatUnread, unreadCount, setNames } = useMessageNotifications(
-    currentMember?.id ?? null,
-    tab === "chat",
-  );
+  const meId = currentMember?.id ?? null;
+  const { unread: chatUnread, unreadCount } = useMessageNotifications(meId, tab === "chat");
 
-  // The notification body says who sent it, and the alert hook has no reason
-  // to hold the member list itself.
-  const memberNames = useMemo(() => {
-    const out: Record<string, string> = {};
-    for (const m of members) out[m.id] = m.name;
-    return out;
-  }, [members]);
-  useEffect(() => setNames(memberNames), [memberNames, setNames]);
+  /**
+   * A conversation a notification asked to open. `nonce` makes tapping the
+   * same person's banner twice still count as a request the second time.
+   */
+  const [chatTarget, setChatTarget] = useState<{ peer: string | null; nonce: number } | null>(null);
+
+  // Leaving the chat spends the request: coming back to it later should open
+  // where the chat normally opens, not on a banner tapped an hour ago.
+  const [targetTab, setTargetTab] = useState(tab);
+  if (tab !== targetTab) {
+    setTargetTab(tab);
+    if (tab !== "chat") setChatTarget(null);
+  }
+
+  // Push: keep this device filed under whoever is using it. Runs on start and
+  // on every profile switch; never prompts (see syncPush).
+  useEffect(() => {
+    if (meId && prefs.notifyMessages) void syncPush(meId);
+  }, [meId, prefs.notifyMessages]);
+
+  // Tell the service worker whether the chat is on screen, so it can skip the
+  // banner for a message you are already watching arrive.
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const post = () =>
+      navigator.serviceWorker.controller?.postMessage({
+        type: "chat-open",
+        open: tab === "chat" && !document.hidden,
+      });
+    post();
+    document.addEventListener("visibilitychange", post);
+    navigator.serviceWorker.addEventListener("controllerchange", post);
+    return () => {
+      document.removeEventListener("visibilitychange", post);
+      navigator.serviceWorker.removeEventListener("controllerchange", post);
+    };
+  }, [tab]);
+
+  // Tapping a notification: either the app was closed and opens at /?chat=…,
+  // or it was open and the service worker sends "open-chat".
+  useEffect(() => {
+    const open = (peer: string | null) => {
+      setTab("chat");
+      setChatTarget({ peer, nonce: Date.now() });
+    };
+
+    const url = new URL(window.location.href);
+    const fromUrl = url.searchParams.get("chat");
+    if (fromUrl) {
+      open(fromUrl === "family" ? null : fromUrl);
+      url.searchParams.delete("chat");
+      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    }
+
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; peer?: string | null } | null;
+      if (data?.type === "open-chat") open(data.peer ?? null);
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
 
   /**
    * Text size is a root font-size, because every measurement in the app is in
@@ -282,7 +335,7 @@ export function Shell() {
         {tab === "todos" ? <TodosTab /> : null}
         {tab === "chores" ? <ChoresTab /> : null}
         {tab === "shopping" ? <ShoppingTab /> : null}
-        {tab === "chat" ? <ChatTab /> : null}
+        {tab === "chat" ? <ChatTab openTo={chatTarget} /> : null}
         {tab === "settings" ? <SettingsTab /> : null}
       </main>
 

@@ -409,7 +409,7 @@ change once and forget:
 | **Layout** | Which tab the dashboard opens on; standard or wide content; text size; whether the calendar opens as a list or a grid | `localStorage` |
 | **On the calendar page** | Whether the quote of the day and the photo wall are shown | `localStorage` |
 | **Weather** | On or off, °C/km or °F/mi, and where it reports from | `localStorage` |
-| **Notifications** | A banner when somebody messages you, and whether it makes a sound | `localStorage` + browser permission |
+| **Notifications** | A banner when somebody messages you — even with the app closed — and whether the open app plays a sound | `localStorage` + browser permission + a push subscription in Postgres |
 | **You** | Your name, photo and colour | Postgres |
 | **Your PIN** | Change it; forget this device | Postgres |
 
@@ -484,25 +484,60 @@ precise home address).
 
 ### Message notifications
 
-A banner when somebody messages you or the group, and a sound if you want one.
-Both are per device, both are off until asked for, and the browser's own
-permission prompt is the gate — a setting that claims to be on while the
-browser has it blocked would be a lie the screen tells about itself, so the
-block says which of the two is refusing.
+A banner when somebody messages you or the group — **with the app closed, the
+phone locked, or the browser minimised**. It uses Web Push: the phone's own
+push service (Google's, Apple's or Mozilla's) wakes the app's service worker,
+which shows the banner. Your own messages never notify you, on any device.
 
-The subscription lives in the shell rather than in the chat tab, which is the
-whole point: the chat's own subscription only exists while the chat is on
-screen, and the message worth being told about is by definition one that
-arrived while you were looking at something else.
+```
+send a message ─► family_messages INSERT
+                    └─ trigger (0017) ─► pg_net POST {message_id} + secret
+                                          └─ family-push Edge Function
+                                               ├─ DM    → the recipient's devices
+                                               └─ group → everyone but the sender
+                                                    └─ Web Push ─► phone
+                                                         └─ public/sw.js shows the banner
+                                                              └─ tap → opens that conversation
+```
 
-A **dot on the Chat tab** appears either way. Permission can be denied, a
-browser can lack notifications entirely, and the household should still be able
-to see that the conversation has moved.
+**Turning it on** is per device: *Settings → Notifications → Tell me about new
+messages*. The browser asks for permission, the device's push endpoint is
+saved against whoever is using it, and that is all. On a shared tablet, the
+subscription follows the profile: switch profile and the tablet starts getting
+the new person's messages instead.
 
-Direct messages are filtered exactly as the chat filters them — every browser
-is sent every row, because there is no login, and the ones that are not yours
-are dropped as a courtesy rather than as a boundary. A notification for someone
-else's DM would make that leak loud as well as visible.
+**iPhone and iPad** only allow push for apps on the Home Screen (iOS 16.4 or
+later). In a Safari tab the toggle explains how: *Share → Add to Home Screen*,
+then turn it on from the installed app. Android and desktop browsers work from
+a normal tab; on desktop the browser has to be running (minimised is fine).
+
+**What the banner shows:** the sender's name and the message (first 140
+characters), or *Sent a photo* / *Sent a voice note*. A newer message in the
+same conversation replaces the banner rather than stacking another one.
+Tapping it opens the app on that conversation. If you are already looking at
+the chat, no banner is shown (except on Apple devices, where Safari withdraws
+push permission from sites that receive a push without showing one).
+
+**No keys to manage.** The `family-push` function generates its own VAPID
+keypair the first time anyone turns notifications on and stores it in
+`family_push_config`, a table only `service_role` can read. The secret the
+trigger uses to prove it is the database is generated inside the database by
+the migration. Nothing goes in `.env`, Cloudflare, or the Supabase dashboard.
+
+**Dead devices clean themselves up.** A push service answering 404/410 (app
+uninstalled, site data cleared) deletes that subscription; five failures in a
+row of any other kind do too.
+
+A **dot on the Chat tab** still appears either way. Permission can be denied,
+a browser can lack push entirely, and the household should still be able to
+see that the conversation has moved.
+
+Security, honestly: subscribing is not an authenticated act — there is no
+login — so anyone holding the publishable key could register a browser as any
+member and receive that member's notifications. That is the same exposure the
+chat already has (every message is readable with that key), and migration
+0005's PART 3 is still the fix for both. What *is* locked: nobody can list or
+edit anyone else's subscriptions, and the private key never leaves Postgres.
 
 ### Housekeeping
 
@@ -570,6 +605,15 @@ Then run, in order:
   one**; it swaps the composite primary key for a surrogate `id`, which is what
   makes more than one sign-up per chore per period possible. Existing ticks
   carry over untouched and score the 1 point they were worth.
+- `supabase/migrations/0017_push_notifications.sql` — push notifications for
+  chat messages. **Notifications with the app closed need this one**, plus the
+  `family-push` Edge Function deployed with JWT verification off:
+
+  ```bash
+  npx supabase functions deploy family-push --no-verify-jwt --project-ref <your-ref>
+  ```
+
+  No secrets to set — the function makes its own keys on first use.
 
 All of them are idempotent — safe to re-run. `0001`–`0003` leave you with:
 
@@ -810,17 +854,19 @@ src/
     palette.ts            member colours, categories, tint()
     storage.ts            upload / sign / remove in the private bucket
     chatRead.ts           per-conversation read marks, for the unread dots
+    push.ts               Web Push: subscribe, unsubscribe, keep in sync per profile
     image.ts              downscale for avatars, square-crop for the icon
     appIcon.ts            the icon cache and the <link rel="icon"> juggling
 public/
   icons/                  raster marks: 192 / 256 / 512 / maskable / apple-touch
-  sw.js                   network-first service worker
+  sw.js                   network-first service worker; shows push banners
 scripts/
   generate-app-icons.mjs  redraws public/icons in pure Node; owns GEOMETRY
 supabase/
   migrations/
-    0001_family_dashboard.sql … 0012_direct_messages.sql
+    0001_family_dashboard.sql … 0017_push_notifications.sql
   functions/family-sync-ical/
+  functions/family-push/  sends chat notifications (Web Push)
 ```
 
 ### Notes on a couple of decisions

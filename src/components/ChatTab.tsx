@@ -463,12 +463,22 @@ function ConversationBar({
 
 /* ------------------------------------------------------------------- Tab */
 
-export function ChatTab() {
+export function ChatTab({
+  openTo = null,
+}: {
+  /**
+   * A conversation a tapped notification asked for. The nonce changes on every
+   * tap, so opening the same person twice still counts.
+   */
+  openTo?: { peer: string | null; nonce: number } | null;
+} = {}) {
   const { currentMember, byId, members } = useFamily();
   const meId = currentMember?.id ?? null;
 
   /** `null` is the family thread; a member id is a one-to-one conversation. */
-  const [conversation, setConversation] = useState<ConversationId>(null);
+  const [conversation, setConversation] = useState<ConversationId>(() =>
+    openTo?.peer && openTo.peer !== meId && byId[openTo.peer] ? openTo.peer : null,
+  );
   const peers = useMemo(() => members.filter((m) => m.id !== meId), [members, meId]);
   const peerIds = useMemo(() => peers.map((m) => m.id), [peers]);
   const other = conversation ? (byId[conversation] ?? null) : null;
@@ -576,6 +586,7 @@ export function ChatTab() {
   useEffect(() => {
     if (!loading && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      pinnedToBottom.current = true;
     }
     // `conversation` is in here so that switching into an already-cached thread
     // still opens at the bottom — that path never flips `loading`.
@@ -590,6 +601,25 @@ export function ChatTab() {
     setNewBelow(0);
     pinnedToBottom.current = true;
     setConversation(next);
+  }
+
+  // A tapped notification, arriving while the chat is already mounted. Handled
+  // during render on the nonce changing — derived state from a prop, which is
+  // the form React asks for — rather than in an effect that would paint the
+  // old thread for a frame first. An id that is not a member (someone removed
+  // since the push was sent) or is yourself falls back to the family thread.
+  const [seenNonce, setSeenNonce] = useState(openTo?.nonce ?? null);
+  if (openTo && openTo.nonce !== seenNonce) {
+    setSeenNonce(openTo.nonce);
+    const target = openTo.peer && openTo.peer !== meId && byId[openTo.peer] ? openTo.peer : null;
+    if (target !== conversation) {
+      // pickConversation, minus its ref write — a ref may not be touched
+      // during render. The effect above re-pins on the conversation changing.
+      setActiveId(null);
+      setPendingDelete(null);
+      setNewBelow(0);
+      setConversation(target);
+    }
   }
 
   // Dismiss the picker on Escape, matching the modal's behaviour.
