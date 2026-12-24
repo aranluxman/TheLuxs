@@ -614,6 +614,9 @@ Then run, in order:
   ```
 
   No secrets to set — the function makes its own keys on first use.
+- `supabase/migrations/0018_pin_lockdown.sql` — makes `family_admin_clear_pin`
+  callable from the SQL editor only (Supabase's default grants had left it open
+  to the browser), and counts wrong guesses in every function that checks a PIN.
 
 All of them are idempotent — safe to re-run. `0001`–`0003` leave you with:
 
@@ -864,7 +867,7 @@ scripts/
   generate-app-icons.mjs  redraws public/icons in pure Node; owns GEOMETRY
 supabase/
   migrations/
-    0001_family_dashboard.sql … 0017_push_notifications.sql
+    0001_family_dashboard.sql … 0018_pin_lockdown.sql
   functions/family-sync-ical/
   functions/family-push/  sends chat notifications (Web Push)
 ```
